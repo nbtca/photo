@@ -70,6 +70,14 @@ const includesHidden = (options: unknown) =>
 const personal = (session: Session, isPersonal: boolean) =>
   isPersonal ? [session.sub, session.admin] : [];
 
+const HOUR_MS = 60 * 60 * 1000;
+const WEEK_MS = 7 * 24 * HOUR_MS;
+
+// Writes invalidate every entry at once, so only answers that depend on the current time, such as
+// recent uploads, need a short life.
+export const cacheTtl = (args: unknown[]) =>
+  args.some((arg) => typeof arg === 'object' && arg !== null && (arg as Options).recent) ? HOUR_MS : WEEK_MS;
+
 // Hidden photos are the only results that differ between members, so every
 // other read is cached once for everyone.
 export const cacheScope = (name: string, args: unknown[], session: Session) =>
@@ -207,7 +215,7 @@ export const queries: Record<string, Handler> = {
   async getPhotosNearId(env, session, photoId: string, options: Options = {}) {
     const { from, values } = conditions(options, session);
     const scope = personal(session, includesHidden(options));
-    const ids = await cached(env, ['order', ...scope, options], async () => {
+    const ids = await cached(env, ['order', ...scope, options], cacheTtl([options]), async () => {
       const rows = await all<{ id: string }>(env, `SELECT p.id ${from} ${orderBy(options)}`, values);
       return rows.map(({ id }) => id);
     });

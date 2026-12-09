@@ -2,7 +2,7 @@ import { type AppEnv, type Session, getSession } from './auth';
 import { MAX_BATCH } from './batch';
 import { cached, invalidate, pruneCache } from './cache';
 import { mutations } from './mutations';
-import { cacheScope, queries } from './query';
+import { cacheScope, cacheTtl, queries } from './query';
 import { MAX_UPLOAD_BYTES } from '../src/photo/limits';
 
 const MB = 1024 * 1024;
@@ -177,6 +177,7 @@ async function run(
       ? await cached(
         env,
         [name, ...cacheScope(name, args, session), args],
+        cacheTtl(args),
         load,
         (stored) => ctx.waitUntil(stored),
       )
