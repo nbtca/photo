@@ -32,7 +32,8 @@ type Row = Record<string, unknown>;
 const DEFAULT_LIMIT = 100;
 const MAX_LIMIT = 2000;
 const NOW = 'strftime(\'%Y-%m-%dT%H:%M:%fZ\', \'now\'';
-const NEWEST = '(SELECT MAX(created_at) FROM photos)';
+// One MAX per hidden value seeks the end of the (hidden, created_at) index; a plain MAX scans it.
+const NEWEST = '(SELECT MAX(newest) FROM (SELECT MAX(created_at) AS newest FROM photos WHERE hidden = 0 UNION ALL SELECT MAX(created_at) FROM photos WHERE hidden = 1))';
 
 // Mirrors `parameterize` in src/utility/string.ts.
 export const slug = (value: string) =>
@@ -69,6 +70,14 @@ const includesHidden = (options: unknown) =>
 const personal = (session: Session, isPersonal: boolean) =>
   isPersonal ? [session.sub, session.admin] : [];
 
+const HOUR_MS = 60 * 60 * 1000;
+const WEEK_MS = 7 * 24 * HOUR_MS;
+
+// Writes invalidate every entry at once, so only answers that depend on the current time, such as
+// recent uploads, need a short life.
+export const cacheTtl = (args: unknown[]) =>
+  args.some((arg) => typeof arg === 'object' && arg !== null && (arg as Options).recent) ? HOUR_MS : WEEK_MS;
+
 // Hidden photos are the only results that differ between members, so every
 // other read is cached once for everyone.
 export const cacheScope = (name: string, args: unknown[], session: Session) =>
@@ -80,6 +89,17 @@ export const cacheScope = (name: string, args: unknown[], session: Session) =>
 function conditions(options: Options, session: Session) {
   const wheres = ['1 = 1'];
   const values: Value[] = [];
+  // Tables that narrow the photos come before photos so SQLite looks each photo up by id.
+  // Without this it walks every visible photo through the hidden index and probes the others.
+  const drivers: { table: string, key: string }[] = [];
+  const driverValues: Value[] = [];
+  const ids = [...new Set(options.photoIds ?? [])];
+  if (ids.length) {
+    drivers.push({ table: 'json_each(?) ids', key: 'ids.value' });
+    driverValues.push(JSON.stringify(ids));
+  }
+  if (options.album?.id) drivers.push({ table: 'album_photo ap', key: 'ap.photo_id' });
+  if (options.tag) drivers.push({ table: 'photo_tags t', key: 't.photo_id' });
   const where = (clause: string, ...bound: Value[]) => {
     wheres.push(clause);
     values.push(...bound);
@@ -112,25 +132,23 @@ function conditions(options: Options, session: Session) {
   if (options.lens?.make) where('p.lens_make_slug = ?', slug(options.lens.make));
   if (options.lens?.model) {
     where('p.lens_model_slug = ?', slug(options.lens.model));
-    if (!options.lens.make) where('p.lens_make IS NULL');
+    if (!options.lens.make) where('p.lens_make_slug IS NULL');
   }
   if (options.album?.id) where('ap.album_id = ?', options.album.id);
-  if (options.tag) {
-    where('EXISTS (SELECT 1 FROM json_each(p.tags) WHERE value = ?)', options.tag);
-  }
+  if (options.tag) where('t.tag = ?', options.tag);
   if (options.film) where('p.film = ?', options.film);
   if (options.recipe) where('p.recipe_title = ?', options.recipe);
   if (options.focal !== undefined && options.focal !== null) {
     where('p.focal_length = ?', options.focal);
   }
-  if (options.photoIds?.length) {
-    where(`p.id IN (${options.photoIds.map(() => '?').join(', ')})`, ...options.photoIds);
-  }
 
+  const [first, ...rest] = drivers;
+  const tables = first
+    ? [`${first.table} CROSS JOIN photos p ON p.id = ${first.key}`, ...rest.map(({ table, key }) => `CROSS JOIN ${table} ON ${key} = p.id`)].join(' ')
+    : 'photos p';
   return {
-    // CROSS JOIN fixes the order: SQLite otherwise walks every photo by date and probes the album for each.
-    from: `FROM ${options.album?.id ? 'album_photo ap CROSS JOIN photos p ON ap.photo_id = p.id' : 'photos p'} WHERE ${wheres.join(' AND ')}`,
-    values,
+    from: `FROM ${tables} WHERE ${wheres.join(' AND ')}`,
+    values: [...driverValues, ...values],
   };
 }
 
@@ -197,7 +215,7 @@ export const queries: Record<string, Handler> = {
   async getPhotosNearId(env, session, photoId: string, options: Options = {}) {
     const { from, values } = conditions(options, session);
     const scope = personal(session, includesHidden(options));
-    const ids = await cached(env, ['order', ...scope, options], async () => {
+    const ids = await cached(env, ['order', ...scope, options], cacheTtl([options]), async () => {
       const rows = await all<{ id: string }>(env, `SELECT p.id ${from} ${orderBy(options)}`, values);
       return rows.map(({ id }) => id);
     });
@@ -205,11 +223,8 @@ export const queries: Record<string, Handler> = {
     if (current < 0) return { photos: [], indexNumber: undefined };
     const start = Math.max(0, current - 1);
     const wanted = ids.slice(start, start + limitOf(options));
-    const rows = await all<{ id: string }>(
-      env,
-      `SELECT p.* ${from} AND p.id IN (${wanted.map(() => '?').join(', ')})`,
-      [...values, ...wanted],
-    );
+    const near = conditions({ ...options, photoIds: wanted }, session);
+    const rows = await all<{ id: string }>(env, `SELECT p.* ${near.from}`, near.values);
     const byId = new Map(rows.map((row) => [row.id, row]));
     return {
       photos: wanted.flatMap((id) => (byId.has(id) ? [present(byId.get(id)!)] : [])),
@@ -285,10 +300,10 @@ export const queries: Record<string, Handler> = {
   getUniqueTags: (env) =>
     all(
       env,
-      `SELECT tags.value AS tag, COUNT(*) AS count, MAX(p.updated_at) AS last_modified
-      FROM photos p, json_each(p.tags) AS tags
+      `SELECT t.tag AS tag, COUNT(*) AS count, MAX(p.updated_at) AS last_modified
+      FROM photo_tags t CROSS JOIN photos p ON p.id = t.photo_id
       WHERE p.hidden = 0
-      GROUP BY tags.value ORDER BY tags.value ASC`,
+      GROUP BY t.tag ORDER BY t.tag ASC`,
     ),
 
   getUniqueRecipes: (env) =>

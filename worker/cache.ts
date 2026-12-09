@@ -1,8 +1,5 @@
 import type { AppEnv } from './auth';
 
-// Writes invalidate everything at once by moving the epoch, so entries live long; the TTL only bounds
-// answers that depend on the current time, such as recent uploads.
-const TTL_MS = 60 * 60 * 1000;
 // D1 caps a value at 2 MB; anything near that is cheaper to recompute than to store.
 const MAX_BYTES = 1_000_000;
 
@@ -17,6 +14,7 @@ async function keyOf(parts: unknown[]) {
 export async function cached<T>(
   env: AppEnv,
   parts: unknown[],
+  ttlMs: number,
   load: () => Promise<T>,
   defer?: (stored: Promise<unknown>) => void,
 ): Promise<T> {
@@ -34,7 +32,7 @@ export async function cached<T>(
   if (!hit || json.length > MAX_BYTES) return value;
   const stored = env.DB.prepare(
     'INSERT OR REPLACE INTO cache (key, value, epoch, expires) VALUES (?1, ?2, ?3, ?4)',
-  ).bind(key, json, hit.epoch, now + TTL_MS).run();
+  ).bind(key, json, hit.epoch, now + ttlMs).run();
   if (defer) defer(stored);
   else await stored;
   return value;
