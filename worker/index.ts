@@ -140,9 +140,10 @@ async function deleteFile(name: string, env: AppEnv, session: Session) {
 // Removes uploads that never became photos and files whose photo is gone.
 async function removeAbandoned(env: AppEnv) {
   const cutoff = new Date(Date.now() - Number(env.PENDING_UPLOAD_TTL) * 1000).toISOString();
+  // Starting from photos lets SQLite find each file by name; joining on '/img/' || name scans every file twice.
   const { results } = await env.DB.prepare(
     `DELETE FROM files WHERE created_at <= ? AND base NOT IN (
-      SELECT f.base FROM files f JOIN photos p ON p.url = '/img/' || f.name
+      SELECT f.base FROM photos p JOIN files f ON f.name = substr(p.url, 6) WHERE substr(p.url, 1, 5) = '/img/'
     ) RETURNING name`,
   )
     .bind(cutoff)
